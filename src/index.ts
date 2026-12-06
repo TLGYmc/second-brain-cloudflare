@@ -24,8 +24,11 @@ import { resolveConfig } from "./config";
 import { resolveIdentityFromToken } from "./lib/identity";
 import { apiHandler } from "./mcp/handler";
 import { augmentOAuthRegistrationRequest } from "./oauth/register";
+import { ensureOAuthNoExpiryMigration } from "./oauth/no-expiry-migration";
 import { defaultHandler } from "./routes";
 import { classifyD1DailyLimitError, dailyLimitMcpResponse, dailyLimitRestResponse } from "./lib/daily-limit";
+import { json } from "./lib/http";
+import { ScopeWriteError, ScopeReadError } from "./lib/scope";
 
 export type { Env } from "./env";
 
@@ -58,6 +61,23 @@ const oauthProvider = new OAuthProvider({
   tokenEndpoint: "/oauth/token",
   clientRegistrationEndpoint: "/oauth/register",
   resolveExternalToken,
+  // Connections must not silently stop working (4.0.4). The library defaults
+  // are a 90-day KV TTL on every dynamically registered client and an absolute
+  // 30-day lifetime on every grant's refresh token (refreshing does not extend
+  // it). Either one lapsing breaks the AI tool's connection with no warning.
+  //
+  // `undefined`, set explicitly, is the library's documented "never expires"
+  // value for both (verified against 0.8.2's dist/oauth-provider.js: the
+  // options are spread over the defaults, and a client/grant is written with no
+  // KV expiration when the option is undefined). `0` is NOT equivalent: for
+  // clientRegistrationTTL it would be passed to KV as expirationTtl: 0, which KV
+  // rejects, and for refreshTokenTTL it disables refresh tokens entirely.
+  //
+  // Access tokens keep their 1-hour default. Records written before 4.0.4 are
+  // rewritten without their expiry by src/oauth/no-expiry-migration.ts.
+  // Revoking every connection stays available at POST /oauth/revoke-all.
+  clientRegistrationTTL: undefined,
+  refreshTokenTTL: undefined,
 });
 
 export default {
@@ -82,8 +102,25 @@ export default {
       // with no wording about the limit. Caught once, here, for every route including /mcp: the
       // MCP surface's own pre-dispatch identity check is itself a D1 read and fails the same way.
       const kind = classifyD1DailyLimitError(e);
-      if (!kind) throw e;
-      return url.pathname === "/mcp" ? dailyLimitMcpResponse(kind) : dailyLimitRestResponse(kind);
+      if (kind) return url.pathname === "/mcp" ? dailyLimitMcpResponse(kind) : dailyLimitRestResponse(kind);
+      // Map a typed scope refusal (write or read) to a 400 for REST only; a plain Error still rethrows.
+      if ((e instanceof ScopeWriteError || e instanceof ScopeReadError) && url.pathname !== "/mcp") {
+        return json({ ok: false, error: e.message }, e.status);
+      }
+      throw e;
+    } finally {
+      // One-time, self-limiting rescue of OAuth records written with an expiry
+      // before 4.0.4. Off the response path; after the first completed run each
+      // isolate pays one KV read, then nothing (see the module comment).
+      //
+      // Started in `finally`, after this request's own response is computed: if
+      // this request is a token refresh, its grant write has already landed, so
+      // the pass can't read the grant before the refresh and write it back after.
+      //
+      // Run from fetch only, not scheduled(): every connection worth rescuing
+      // reaches the Worker here (its token refreshes and /mcp calls), and the
+      // cron's subrequest budget is locked by test/integration/*budget* tests.
+      ctx.waitUntil(ensureOAuthNoExpiryMigration(env));
     }
   },
   scheduled: async (event: ScheduledEvent, rawEnv: Env, ctx: ExecutionContext) => {
